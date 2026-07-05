@@ -1,39 +1,32 @@
-// src/controllers/webhookController.js
-const amqp = require('amqplib');
-const WebhookEvent = require('../models/WebhookEvent');
+const { publishWebhook } = require('../queues/publisher');
 const { verifySignature } = require('../utils/signature');
-
-let channel;
-
-async function initRabbitMQ() {
-  const connection = await amqp.connect(process.env.RABBITMQ_URL);
-  channel = await connection.createChannel();
-  await channel.assertQueue('webhook.events', { durable: true });
-}
+const logger = require('../utils/logger');
+const WebhookEvent = require('../models/WebhookEvent');
 
 const handleWebhook = async (req, res) => {
   try {
-    const signatureValid = verifySignature(req);
-    if (!signatureValid) return res.status(401).json({ error: 'Invalid signature' });
+    const eventId = req.body.eventId || req.body.id || `evt_${Date.now()}`;
 
-    const eventId = req.body.id || `evt_${Date.now()}`;
-    
-    await WebhookEvent.findOneAndUpdate(
-      { eventId },
-      { $setOnInsert: { payload: req.body, source: req.headers['x-source'] } },
-      { upsert: true }
-    );
+    // const existing = await WebhookEvent.findOne({ eventId });
+    // if (existing?.status === 'processed') {
+    //   logger.info(`⏭️ Already processed, skipping: ${eventId}`);
+    //   return res.status(200).json({ status: 'already_processed', eventId });
+    // }
 
-    channel.sendToQueue('webhook.events', Buffer.from(JSON.stringify({
-      eventId,
-      payload: req.body
-    })), { persistent: true });
 
-    res.status(202).json({ status: 'accepted' });
+    const result = await publishWebhook(eventId, req.body, {
+      source: req.headers['x-source'] || 'unknown'
+    });
+
+    res.status(202).json({ 
+      status: 'accepted', 
+      eventId 
+    });
+
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Internal error' });
+    logger.error('Webhook handler error', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 };
 
-module.exports = { handleWebhook, initRabbitMQ };
+module.exports = { handleWebhook };

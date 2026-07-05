@@ -14,7 +14,7 @@ const getDLQ = async (req, res) => {
       .sort({ updatedAt: -1 })
       .limit(parseInt(limit))
       .skip((parseInt(page) - 1) * parseInt(limit))
-      .lean(); // Faster response
+      .lean();
 
     const total = await WebhookEvent.countDocuments({ status: 'failed' });
 
@@ -25,7 +25,7 @@ const getDLQ = async (req, res) => {
         total,
         page: parseInt(page),
         limit: parseInt(limit),
-        pages: Math.ceil(total / limit)
+        pages: Math.ceil(total / parseInt(limit))
       }
     });
   } catch (error) {
@@ -42,16 +42,10 @@ const reprocessFromDLQ = async (req, res) => {
       return res.status(400).json({ success: false, error: 'eventId is required' });
     }
 
-    const event = await WebhookEvent.findOne({ 
-      eventId, 
-      status: 'failed' 
-    });
+    const event = await WebhookEvent.findOne({ eventId, status: 'failed' });
 
     if (!event) {
-      return res.status(404).json({ 
-        success: false, 
-        error: 'Event not found in DLQ' 
-      });
+      return res.status(404).json({ success: false, error: 'Event not found in DLQ' });
     }
 
     const channel = getChannel();
@@ -59,21 +53,17 @@ const reprocessFromDLQ = async (req, res) => {
       return res.status(500).json({ success: false, error: 'RabbitMQ channel not available' });
     }
 
-    // Reset and requeue
     channel.sendToQueue('webhook.events', 
       Buffer.from(JSON.stringify({ 
         eventId: event.eventId, 
         payload: event.payload,
-        attempt: 0,           // Reset attempt count
-        reprocessed: true
+        attempt: 0,
+        reprocessed: true,
+        reprocessedAt: new Date().toISOString()
       })), 
-      { 
-        persistent: true,
-        priority: 1 // Higher priority for reprocessed events
-      }
+      { persistent: true }
     );
 
-    // Update status
     await WebhookEvent.updateOne(
       { eventId }, 
       { 
@@ -88,22 +78,22 @@ const reprocessFromDLQ = async (req, res) => {
 
     res.json({ 
       success: true, 
-      message: `Event ${eventId} successfully sent for reprocessing` 
+      message: `Event ${eventId} sent for reprocessing` 
     });
 
   } catch (error) {
     logger.error('Reprocess DLQ failed:', error);
-    res.status(500).json({ 
-      success: false, 
-      error: 'Failed to reprocess event' 
-    });
+    res.status(500).json({ success: false, error: 'Failed to reprocess event' });
   }
 };
 
-// Bonus: Reprocess All Failed Events (Use with caution)
 const reprocessAllDLQ = async (req, res) => {
   try {
-    const events = await WebhookEvent.find({ status: 'failed' }).limit(50); // Safety limit
+    const events = await WebhookEvent.find({ status: 'failed' }).limit(100); // safety limit
+
+    if (events.length === 0) {
+      return res.json({ success: true, message: 'No failed events to reprocess' });
+    }
 
     const channel = getChannel();
     let count = 0;
@@ -113,7 +103,8 @@ const reprocessAllDLQ = async (req, res) => {
         Buffer.from(JSON.stringify({ 
           eventId: event.eventId, 
           payload: event.payload,
-          attempt: 0 
+          attempt: 0,
+          reprocessed: true
         })), 
         { persistent: true }
       );
@@ -122,7 +113,7 @@ const reprocessAllDLQ = async (req, res) => {
 
     await WebhookEvent.updateMany(
       { status: 'failed' }, 
-      { status: 'pending', attempts: 0 }
+      { status: 'pending', attempts: 0, error: null }
     );
 
     logger.info(`🔄 Reprocessed ${count} events from DLQ`);
@@ -131,14 +122,11 @@ const reprocessAllDLQ = async (req, res) => {
       success: true, 
       message: `${count} events sent for reprocessing` 
     });
+
   } catch (error) {
     logger.error('Bulk reprocess failed:', error);
     res.status(500).json({ success: false, error: 'Bulk reprocess failed' });
   }
 };
 
-module.exports = { 
-  getDLQ, 
-  reprocessFromDLQ,
-  reprocessAllDLQ 
-};
+module.exports = { getDLQ, reprocessFromDLQ, reprocessAllDLQ };

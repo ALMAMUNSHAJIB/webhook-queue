@@ -5,102 +5,151 @@ const WebhookEvent = require('../models/WebhookEvent');
 const logger = require('../utils/logger');
 
 const MAX_RETRIES = 5;
+const QUEUE = 'webhook.events';
 
 function getBackoffDelay(attempt) {
-  return Math.pow(2, attempt) * 1000; // Exponential: 1s, 2s, 4s, 8s, 16s
+    return Math.min(Math.pow(2, attempt) * 1000, 60000); // max 60s
 }
 
 async function startWorker() {
-  const channel = getChannel();
-  channel.prefetch(8);
-
-  channel.consume('webhook.events', async (msg) => {
-    if (!msg) return;
-
-    const content = JSON.parse(msg.content.toString());
-    const { eventId, payload } = content;
-    const lockKey = `lock:webhook:${eventId}`;
-
-    let lock;
-
-    try {
-      // === Advanced Redlock Acquire ===
-      lock = await redlock.acquire([lockKey], 45000); // 45 seconds lock
-
-      // Check if already processed
-      const existing = await WebhookEvent.findOne({ eventId });
-      if (existing?.status === 'processed') {
-        channel.ack(msg);
+    const channel = getChannel();
+    if (!channel) {
+        logger.error('RabbitMQ channel not available');
         return;
-      }
+    }
 
-      // ================== BUSINESS LOGIC ==================
-      await processBusinessLogic(payload);
-      // ===================================================
+    channel.prefetch(8);
 
-      await WebhookEvent.findOneAndUpdate(
-        { eventId },
-        { 
-          status: 'processed', 
-          processedAt: new Date(),
-          attempts: (existing?.attempts || 0) + 1 
-        },
-        { upsert: true }
-      );
+    const { consumerTag } = await channel.consume(QUEUE, async (msg) => {
+        if (!msg) return;
 
-      channel.ack(msg);
-      logger.info(`✅ Webhook processed successfully: ${eventId}`);
+        let content = null;
+        let lock = null;
 
-    } catch (error) {
-      if (error.name === 'LockError') {
-        logger.warn(`Lock contention for ${eventId}, will retry later`);
-        channel.nack(msg, false, true);
-        return;
-      }
+        try {
+            const raw = msg.content.toString().trim();
+            if (!raw) {
+                channel.ack(msg);
+                return;
+            }
 
-      logger.error(`❌ Processing failed for ${eventId}`, error);
+            content = JSON.parse(raw);
+            const { eventId, payload, attempt = 0 } = content;
 
-      const attempt = (content.attempt || 0) + 1;
+            const lockKey = `lock:webhook:${eventId}`;
 
-      await WebhookEvent.findOneAndUpdate(
+            // ================== REDLOCK ==================
+            try {
+                lock = await redlock.acquire([lockKey], 60000);
+                logger.info(`🔒 Lock Acquired: ${eventId}`);
+            } catch (error) {
+                if (
+                    error.name === "LockError" ||
+                    error.name === "ResourceLockedError"
+                ) {
+                    logger.info(`🔒 Already processing: ${eventId}`);
+                    channel.ack(msg);
+                    return;
+                }
+
+                if (
+                    error.name === "ExecutionError" &&
+                    error.message.includes("quorum")
+                ) {
+                    logger.info(`🔒 Lock busy: ${eventId}`);
+                    channel.ack(msg);
+                    return;
+                }
+
+                throw error;
+            }
+            // ============================================
+
+            // Idempotency Check
+            const existing = await WebhookEvent.findOne({ eventId });
+            if (existing?.status === 'processed') {
+                logger.info(`⏭️ Already processed: ${eventId}`);
+                channel.ack(msg);
+                return;
+            }
+
+            // Business Logic
+            await processBusinessLogic(payload);
+
+            // Mark as success
+            await WebhookEvent.findOneAndUpdate(
+                { eventId },
+                {
+                    status: 'processed',
+                    processedAt: new Date(),
+                    attempts: (existing?.attempts || 0) + 1
+                },
+                { upsert: true }
+            );
+
+            channel.ack(msg);
+            logger.info(`✅ Successfully processed: ${eventId}`);
+
+        } catch (error) {
+            await handleError(channel, msg, content, error);
+        } finally {
+            // ================== RELEASE LOCK ==================
+            if (lock) {
+                try {
+                    await lock.release();
+                    logger.info(`🔓 Lock Released: ${content?.eventId || 'unknown'}`);
+                } catch (e) {
+                    logger.warn(`Failed to release lock for ${content?.eventId}`);
+                }
+            }
+            // =================================================
+        }
+    }, { noAck: false });
+
+    logger.info(`🚀 Webhook Consumer Started (Tag: ${consumerTag})`);
+}
+
+async function handleError(channel, msg, content, error) {
+    const eventId = content?.eventId || 'unknown';
+    const attempt = (content?.attempt || 0) + 1;
+
+    logger.error(`❌ Processing failed ${eventId} (Attempt ${attempt}/${MAX_RETRIES})`, error);
+
+    await WebhookEvent.findOneAndUpdate(
         { eventId },
         {
-          status: 'failed',
-          attempts: attempt,
-          error: error.message,
-          lastFailedAt: new Date()
+            status: 'failed',
+            attempts: attempt,
+            error: error.message,
+            lastFailedAt: new Date()
         },
         { upsert: true }
-      );
+    );
 
-      if (attempt >= MAX_RETRIES) {
-        channel.ack(msg); // Move to DLQ
-        logger.warn(`📌 Event moved to DLQ: ${eventId}`);
-      } else {
+    if (attempt >= MAX_RETRIES) {
+        channel.nack(msg, false, false); // Send to DLQ
+        logger.warn(`📌 Max retries reached → DLQ: ${eventId}`);
+    } else {
         const delay = getBackoffDelay(attempt);
-        
-        channel.sendToQueue('webhook.events', 
-          Buffer.from(JSON.stringify({ ...content, attempt })),
-          { persistent: true }
-        );
-        
+        logger.info(`🔄 Retrying ${eventId} after ${delay}ms`);
+
+        setTimeout(() => {
+            channel.sendToQueue(QUEUE,
+                Buffer.from(JSON.stringify({ ...content, attempt })),
+                { persistent: true }
+            );
+        }, delay);
+
         channel.ack(msg);
-        logger.info(`🔄 Scheduled retry #${attempt} in ${delay/1000}s for ${eventId}`);
-      }
-    } finally {
-      if (lock) {
-        try {
-          await lock.release();
-        } catch (e) {
-          // Lock already expired, ignore
-        }
-      }
     }
-  });
 }
 
 async function processBusinessLogic(payload) {
-  console.log("Processing payload:", payload);
+    console.log("🚀 Start Processing");
+
+    await new Promise(resolve => setTimeout(resolve, 10000));
+
+    console.log("✅ End Processing");
 }
 
 module.exports = startWorker;
